@@ -1,0 +1,85 @@
+name: Sync TLA+ 1.7.x JARs
+
+on:
+  push:
+    paths:
+      - '.github/workflows/sync-tlaplus-1.7-jars.yml'
+  schedule:
+    - cron: '17 1 * * *' # 09:17 in Taiwan
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-tlaplus-1.7-jars
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    if: github.repository != 'tlaplus/tlaplus' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Mirror JARs as Git files and tag their commits
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          source_repo=tlaplus/tlaplus
+          work_dir="$(mktemp -d)"
+          releases="$work_dir/releases.tsv"
+          gh api --paginate "repos/$source_repo/releases?per_page=100" --jq '
+            .[] | select((.draft | not) and (.tag_name | test("^v1[.]7[.][0-9]+$")))
+            | . as $release | .assets[]
+            | select(.name == "tla2tools.jar" and .state == "uploaded")
+            | [$release.tag_name, .size, (.digest // "")] | @tsv
+          ' | sort -V > "$releases"
+          test -s "$releases"
+
+          gh auth setup-git --hostname github.com
+          git clone --single-branch --branch "$TARGET_BRANCH" \
+            "https://github.com/$GITHUB_REPOSITORY.git" "$work_dir/mirror"
+          cd "$work_dir/mirror"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          while IFS=$'\t' read -r tag size digest; do
+            path="releases/$tag/tla2tools.jar"
+            if [[ ! -f "$path" ]]; then
+              mkdir -p "$(dirname "$path")"
+              gh release download "$tag" --repo "$source_repo" \
+                --pattern tla2tools.jar --output "$work_dir/tla2tools.jar"
+              mv "$work_dir/tla2tools.jar" "$path"
+            fi
+            if [[ "$(wc -c < "$path")" -ne "$size" ]]; then
+              echo "::error::$path has an unexpected size"
+              exit 1
+            fi
+            if [[ -n "$digest" ]]; then
+              [[ "$digest" == sha256:* ]]
+              printf '%s  %s\n' "${digest#sha256:}" "$path" | sha256sum --check
+            fi
+            unzip -tq "$path"
+
+            if git show-ref --verify --quiet "refs/tags/$tag"; then
+              if [[ "$(git rev-parse --verify "refs/tags/$tag:$path")" != "$(git hash-object "$path")" ]] ||
+                 ! git diff --quiet HEAD -- "$path" ||
+                 ! git ls-files --error-unmatch -- "$path" >/dev/null; then
+                echo "::error::Existing tag $tag or the default branch points to a different snapshot"
+                exit 1
+              fi
+              echo "Already synchronized $tag"
+              continue
+            fi
+
+            git add -- "$path"
+            if ! git diff --cached --quiet; then
+              git commit -m "Mirror TLA+ $tag tla2tools.jar"
+            fi
+            git tag "$tag"
+            git push --atomic origin "HEAD:refs/heads/$TARGET_BRANCH" "refs/tags/$tag"
+          done < "$releases"
